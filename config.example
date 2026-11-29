@@ -1,0 +1,35 @@
+# TailBridge configuration – ~/.config/tailbridge/config
+# Changes take effect the next time you start the bridge.
+
+# Name of the service, only used for labels in the menu
+SERVICE_NAME="Jellyfin"
+
+# Address of the service in your tailnet: Tailscale IP or MagicDNS name, with port
+TARGET=""
+
+# Port your devices connect to on this Mac (empty = same as the target port)
+LISTEN_PORT=""
+
+# 1 = only devices in the local subnet can connect, and the bridge asks before it starts
+#     on a network you have not marked as trusted (recommended)
+LAN_ONLY=1
+
+# 1 = stop the bridge automatically when this Mac leaves the network
+AUTO_STOP_ON_LEAVE=1
+
+# 1 = start the bridge automatically on trusted networks (needs the menu bar app).
+#     It won't restart on a network where you stopped it yourself.
+AUTO_START=0
+
+# Router MAC addresses of networks you trust and their names (managed via the menu)
+TRUSTED_NETWORKS=""
+NETWORK_NAMES=""
+
+# Optional fixed IP for one network (managed via the menu: "Set up a fixed IP …")
+FIXED_LOCATION=""
+FIXED_IP=""
+FIXED_NETWORK=""
+HOME_LOCATION="Automatic"
+
+# Language of dialogs and menu: "de", "en" or empty (= system language)
+LANGUAGE=""

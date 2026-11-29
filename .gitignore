@@ -1,0 +1,9 @@
+# personal settings never belong in the repository
+config
+*.conf
+!config.example
+.DS_Store
+*.app/
+
+# your own icons
+custom-icons/

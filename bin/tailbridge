@@ -1,0 +1,606 @@
+#!/bin/bash
+# TailBridge – reach a service in your Tailscale network from devices that can't run Tailscale
+# (smart TVs, consoles, guests' phones …) by bridging it into the local network through your Mac.
+#
+# Usage:
+#   tailbridge                       toggle the bridge (used by the Dock app)
+#   tailbridge start | stop          start / stop the bridge
+#   tailbridge status                print the current status
+#   tailbridge doctor                check everything and print a report (paste it into GitHub issues)
+#   tailbridge target                change the target service (address:port)
+#   tailbridge timer MINUTES         stop the bridge automatically after MINUTES
+#   tailbridge timer-off             cancel the auto-stop timer
+#   tailbridge copy                  copy the TV address to the clipboard
+#   tailbridge lock IP | unlock      only allow one device (e.g. the TV) / allow the whole network again
+#   tailbridge trust | untrust       trust / forget the current network
+#   tailbridge fixed-ip-setup        create a network location with a fixed IP for the current network
+#   tailbridge location fixed|home   switch the network location (Touch ID)
+#   tailbridge toggle-setting KEY    switch LAN_ONLY, AUTO_STOP_ON_LEAVE or AUTO_START on/off
+#   tailbridge language auto|de|en   set the language
+#   tailbridge update                update from GitHub (if installed from a git clone)
+#   tailbridge version | help
+#
+# MIT License – see LICENSE
+
+VERSION="1.0.0"
+export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+
+APP_SUPPORT="$HOME/Library/Application Support/TailBridge"
+CONF_DIR="$HOME/.config/tailbridge"
+CONF="$CONF_DIR/config"
+STATE="/tmp/tailbridge-$(id -u)"
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
+NOTIFIER="$APP_SUPPORT/helpers/TailBridgeNotify.app"
+AUTH="$APP_SUPPORT/helpers/TailBridgeAuth.app/Contents/MacOS/TailBridgeAuth"
+mkdir -p "$STATE" "$CONF_DIR"
+
+TS="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
+[ -x "$TS" ] || TS="$(command -v tailscale 2>/dev/null)"
+
+# ---------------------------------------------------------------- configuration (defaults)
+SERVICE_NAME="Jellyfin"        # only used for labels
+TARGET=""                      # host:port in your tailnet, e.g. 100.101.102.103:8096
+LISTEN_PORT=""                 # port on this Mac (default: same as the target port)
+LAN_ONLY=1                     # 1 = only devices in the local subnet may connect
+AUTO_STOP_ON_LEAVE=1           # 1 = stop automatically when this Mac leaves the network
+AUTO_START=0                   # 1 = start automatically on trusted networks (needs the menu bar)
+TRUSTED_NETWORKS=""            # space-separated router MAC addresses
+NETWORK_NAMES=""               # "mac|Name;mac|Name"
+FIXED_LOCATION=""              # name of the macOS network location with a fixed IP (optional)
+FIXED_IP=""                    # the fixed IP used in that location
+FIXED_NETWORK=""               # router MAC of the network the fixed-IP location belongs to
+HOME_LOCATION="Automatic"      # the normal macOS network location
+LANGUAGE=""                    # "de", "en" or empty (= system language)
+[ -f "$CONF" ] && . "$CONF"
+
+# ---------------------------------------------------------------- language
+LANG_DE=0
+case "$(defaults read -g AppleLanguages 2>/dev/null | sed -n 2p)" in *\"de*) LANG_DE=1 ;; esac
+case "$LANGUAGE" in de) LANG_DE=1 ;; en) LANG_DE=0 ;; esac
+L() { if [ "$LANG_DE" = 1 ]; then printf '%s' "$1"; else printf '%s' "$2"; fi; }
+
+# ---------------------------------------------------------------- helpers: config
+conf_set() {  # conf_set KEY VALUE
+  local tmp="$CONF.tmp"
+  touch "$CONF"
+  grep -v "^$1=" "$CONF" > "$tmp" 2>/dev/null
+  printf '%s="%s"\n' "$1" "$2" >> "$tmp"
+  mv "$tmp" "$CONF"
+}
+clean_text() { printf '%s' "$1" | tr -d '"|;\\$`' | cut -c1-40; }
+target_host() { printf '%s' "${TARGET%:*}"; }
+target_port() { case "$TARGET" in *:*) printf '%s' "${TARGET##*:}" ;; *) printf '8096' ;; esac; }
+listen_port() { printf '%s' "${LISTEN_PORT:-$(target_port)}"; }
+
+# ---------------------------------------------------------------- helpers: network
+lan_iface() {
+  local i n
+  i=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
+  case "$i" in en*) printf '%s' "$i"; return ;; esac
+  for n in 0 1 2 3 4 5 6 7 8; do
+    ipconfig getifaddr "en$n" >/dev/null 2>&1 && { printf 'en%s' "$n"; return; }
+  done
+}
+local_ip() { local i; i=$(lan_iface); [ -n "$i" ] && ipconfig getifaddr "$i" 2>/dev/null; }
+gateway() {
+  local i g; i=$(lan_iface)
+  [ -n "$i" ] && g=$(route -n get -ifscope "$i" default 2>/dev/null | awk '/gateway:/{print $2}')
+  [ -n "$g" ] || g=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}')
+  printf '%s' "$g"
+}
+network_id() {  # router MAC address (falls back to the router IP)
+  local g m; g=$(gateway); [ -n "$g" ] || return 0
+  m=$(arp -n "$g" 2>/dev/null | awk '/ at /{print $4}')
+  case "$m" in ""|*incomplete*) printf '%s' "$g" ;; *) printf '%s' "$m" ;; esac
+}
+lan_cidr() {  # e.g. 192.168.1.0/24
+  local i ip mask i1 i2 i3 i4 m1 m2 m3 m4 bits=0 o
+  i=$(lan_iface); ip=$(ipconfig getifaddr "$i" 2>/dev/null)
+  mask=$(ipconfig getoption "$i" subnet_mask 2>/dev/null); [ -n "$mask" ] || mask="255.255.255.0"
+  [ -n "$ip" ] || return 1
+  IFS=. read -r i1 i2 i3 i4 <<< "$ip"
+  IFS=. read -r m1 m2 m3 m4 <<< "$mask"
+  for o in "$m1" "$m2" "$m3" "$m4"; do while [ "$o" -gt 0 ]; do bits=$((bits + (o & 1))); o=$((o >> 1)); done; done
+  printf '%d.%d.%d.%d/%d' $((i1 & m1)) $((i2 & m2)) $((i3 & m3)) $((i4 & m4)) "$bits"
+}
+is_trusted() { local n; n="${1:-$(network_id)}"; [ -n "$n" ] && case " $TRUSTED_NETWORKS " in *" $n "*) return 0 ;; esac; return 1; }
+net_name() {  # net_name MAC -> stored name (or empty)
+  printf '%s' "$NETWORK_NAMES" | tr ';' '\n' | awk -F'|' -v m="$1" '$1==m{print $2; exit}'
+}
+set_net_name() {  # set_net_name MAC NAME (empty NAME removes it)
+  local new
+  new=$(printf '%s' "$NETWORK_NAMES" | tr ';' '\n' | awk -F'|' -v m="$1" 'NF && $1!=m' | tr '\n' ';' | sed 's/;$//')
+  [ -n "$2" ] && new="${new:+$new;}$1|$2"
+  NETWORK_NAMES="$new"; conf_set NETWORK_NAMES "$new"
+}
+wifi_service() {
+  networksetup -listnetworkserviceorder 2>/dev/null | awk -v dev="$(lan_iface)" '
+    /^\([0-9*]+\) /{ sub(/^\([0-9*]+\) /, ""); name=$0 }
+    /Device: /{ if (index($0, "Device: " dev ")")) { print name; exit } }'
+}
+is_running() { pgrep -f "socat TCP-LISTEN:$(listen_port)," >/dev/null; }
+ts_connected() { [ -n "$TS" ] && "$TS" status >/dev/null 2>&1; }
+tv_url() { local ip; ip=$(local_ip); printf 'http://%s:%s' "${ip:-?}" "$(listen_port)"; }
+valid_ip() {
+  printf '%s' "$1" | grep -Eq '^([0-9]{1,3}\.){3}[0-9]{1,3}$' || return 1
+  ! printf '%s' "$1" | tr '.' '\n' | awk '$1>255{bad=1} END{exit !bad}'
+}
+
+# ---------------------------------------------------------------- helpers: UI
+notify() {  # notify TITLE [TEXT]
+  if [ -d "$NOTIFIER" ]; then
+    printf '%s\n%s\n' "$1" "${2:-}" > "$STATE/notify"
+    open -g "$NOTIFIER" 2>/dev/null && return 0
+  fi
+  osascript -e "display notification \"${2:-}\" with title \"$1\"" >/dev/null 2>&1
+}
+
+ICON=""
+for f in "/Applications/TailBridge.app/Contents/Resources/applet.icns" \
+         "$HOME/Applications/TailBridge.app/Contents/Resources/applet.icns" \
+         "$APP_SUPPORT/assets/AppIcon.icns"; do
+  [ -f "$f" ] && { ICON="$f"; break; }
+done
+
+# ui EXPR: runs an AppleScript dialog expression via System Events (keyboard focus, no timeout).
+# "@ICON@" inside EXPR is replaced with the TailBridge icon.
+ui() {
+  local expr="$1" pre="set ic to 0" errf="$STATE/ui.err" out
+  if [ -n "$ICON" ]; then
+    pre="set ic to (POSIX file \"$ICON\" as alias)"; expr="${expr//@ICON@/with icon ic}"
+  else
+    expr="${expr//@ICON@/}"
+  fi
+  if out=$(osascript -e 'with timeout of 86400 seconds' -e "$pre" \
+           -e 'tell application "System Events" to activate' \
+           -e "tell application \"System Events\" to set r to ($expr)" \
+           -e 'end timeout' -e 'return r' 2>"$errf"); then
+    printf '%s' "$out"; return 0
+  fi
+  if grep -Eq -- '-1743|-1719|-10004|not allowed|nicht erlaubt' "$errf"; then
+    osascript -e 'with timeout of 86400 seconds' -e "$pre" -e "set r to ($expr)" \
+              -e 'end timeout' -e 'return r' 2>/dev/null
+    return $?
+  fi
+  return 1
+}
+dialog() { ui "display dialog \"$1\" with title \"TailBridge\" @ICON@ buttons {\"OK\"} default button 1" >/dev/null; }
+ask_text() {  # ask_text "message" "default" "button" -> text (fails on cancel)
+  ui "text returned of (display dialog \"$1\" default answer \"$2\" with title \"TailBridge\" @ICON@ buttons {\"$(L Abbrechen Cancel)\", \"$3\"} default button 2 cancel button 1)"
+}
+
+# ---------------------------------------------------------------- settings
+ask_target() {
+  local msg cur input host port
+  msg=$(L "Adresse des Dienstes in deinem Tailnet (Tailscale-IP oder Gerätename) mit Port,\nz. B. 100.101.102.103:8096" \
+          "Address of the service in your tailnet (Tailscale IP or device name) with port,\ne.g. 100.101.102.103:8096")
+  cur="$TARGET"
+  while true; do
+    input=$(ask_text "$msg" "$cur" "$(L Speichern Save)") || return 1
+    input=$(printf '%s' "$input" | tr -d '[:space:]' | sed -E 's#^https?://##; s#/.*$##')
+    cur="$input"; host="${input%:*}"; port=""
+    case "$input" in *:*) port="${input##*:}" ;; esac
+    if [ -z "$host" ]; then
+      msg=$(L "Bitte eine Adresse eingeben, z. B. 100.101.102.103:8096" "Please enter an address, e.g. 100.101.102.103:8096"); continue
+    fi
+    if [ -n "$port" ] && ! printf '%s' "$port" | grep -Eq '^[0-9]{1,5}$'; then
+      msg=$(L "„$port“ ist kein gültiger Port. Bitte nochmal eingeben:" "'$port' is not a valid port. Please try again:"); continue
+    fi
+    if printf '%s' "$host" | grep -Eq '^[0-9.]+$' && ! valid_ip "$host"; then
+      msg=$(L "„$host“ ist keine gültige IP-Adresse. Bitte nochmal eingeben:" "'$host' is not a valid IP address. Please try again:"); continue
+    fi
+    [ -n "$port" ] || input="$input:8096"
+    TARGET="$input"; conf_set TARGET "$TARGET"
+    return 0
+  done
+}
+
+with_restart() {  # with_restart COMMAND… : runs a settings change and restarts a running bridge
+  local was=0; is_running && was=1
+  [ "$was" -eq 1 ] && kill_bridge
+  "$@"; local rc=$?
+  if [ "$was" -eq 1 ]; then . "$CONF"; do_start restart; fi
+  return $rc
+}
+
+do_set_name() {
+  local n
+  n=$(ask_text "$(L 'Name des Dienstes (nur für die Anzeige), z. B. Jellyfin, Plex, Home Assistant:' 'Name of the service (only used for labels), e.g. Jellyfin, Plex, Home Assistant:')" "$SERVICE_NAME" "$(L Speichern Save)") || return 0
+  n=$(clean_text "$n"); [ -n "$n" ] || return 0
+  SERVICE_NAME="$n"; conf_set SERVICE_NAME "$n"
+  notify "$(L 'Gespeichert' 'Saved')" "$(L 'Dienst' 'Service'): $n"
+}
+
+set_port_value() { LISTEN_PORT="$1"; conf_set LISTEN_PORT "$1"; }
+do_set_port() {
+  local p
+  p=$(ask_text "$(L "Port auf diesem Mac, über den sich deine Geräte verbinden (Ziel-Port: $(target_port)):" "Port on this Mac your devices connect to (target port: $(target_port)):")" "$(listen_port)" "$(L Speichern Save)") || return 0
+  printf '%s' "$p" | grep -Eq '^[0-9]{1,5}$' && [ "$p" -ge 1 ] && [ "$p" -le 65535 ] || { dialog "$(L 'Ungültiger Port.' 'Invalid port.')"; return 0; }
+  with_restart set_port_value "$p"
+  notify "$(L 'Gespeichert' 'Saved')" "$(L "Port auf dem Mac: $p" "Port on this Mac: $p")"
+}
+
+toggle_value() { local v; eval "v=\$$1"; [ "$v" = 1 ] && v=0 || v=1; eval "$1=$v"; conf_set "$1" "$v"; }
+do_toggle_setting() {
+  case "$1" in
+    LAN_ONLY)                with_restart toggle_value LAN_ONLY ;;
+    AUTO_STOP_ON_LEAVE|AUTO_START) toggle_value "$1" ;;
+    *) echo "Unknown setting: $1"; return 1 ;;
+  esac
+  local v; eval "v=\$$1"
+  case "$1" in
+    LAN_ONLY)           notify "$(L 'Nur lokales Netzwerk' 'Local network only'): $( [ "$v" = 1 ] && L an on || L aus off )" ;;
+    AUTO_STOP_ON_LEAVE) notify "$(L 'Automatisch stoppen beim Verlassen' 'Auto-stop when leaving'): $( [ "$v" = 1 ] && L an on || L aus off )" ;;
+    AUTO_START)         notify "$(L 'Automatisch starten' 'Auto-start'): $( [ "$v" = 1 ] && L an on || L aus off )" "$(L 'In vertrauenswürdigen Netzwerken, solange die Menüleiste läuft.' 'On trusted networks, while the menu bar is running.')" ;;
+  esac
+}
+
+do_language() {
+  case "$1" in auto) LANGUAGE="" ;; de|en) LANGUAGE="$1" ;; *) return 0 ;; esac
+  conf_set LANGUAGE "$LANGUAGE"
+}
+
+# ---------------------------------------------------------------- bridge
+timer_off() {
+  if [ -f "$STATE/timer" ]; then
+    local pid; pid=$(awk '{print $1}' "$STATE/timer")
+    pkill -P "$pid" 2>/dev/null; kill "$pid" 2>/dev/null
+    rm -f "$STATE/timer"
+  fi
+}
+
+kill_bridge() { pkill -f "socat TCP-LISTEN:$(listen_port)," 2>/dev/null; sleep 0.3; }
+
+do_stop() {  # do_stop [quiet|silent]   silent = internal stop (no notification, no "manually stopped" flag)
+  timer_off
+  kill_bridge
+  rm -f "$STATE/started" "$STATE/network" "$STATE/ip" "$STATE/lock"
+  if [ "$1" != silent ]; then
+    network_id > "$STATE/manual-stop"         # don't auto-start again on this network
+    notify "$(L 'Brücke gestoppt' 'Bridge stopped')" "$(L 'Geräte im Netzwerk haben keinen Zugriff mehr.' 'Devices on the network no longer have access.')"
+  fi
+}
+
+# do_start MODE:  "" = dialogs, quiet = notifications, auto = automatic start (never asks),
+#                 restart = internal restart (no questions, no notification)
+do_start() {
+  local mode="$1" interactive=1
+  case "$mode" in auto|restart) interactive=0 ;; esac
+  if is_running; then
+    [ -z "$mode" ] && dialog "$(L 'Die Brücke läuft bereits.' 'The bridge is already running.')\n\n$(L 'Adresse für den Fernseher' 'Address for your TV'):\n$(tv_url)"
+    return 0
+  fi
+  if ! command -v socat >/dev/null; then
+    [ "$interactive" = 1 ] && dialog "$(L 'socat fehlt. Bitte im Terminal ausführen' 'socat is missing. Please run in Terminal'):\n\nbrew install socat"
+    return 1
+  fi
+  if [ -z "$TARGET" ]; then
+    [ "$interactive" = 1 ] || return 1
+    ask_target || return 0
+  fi
+
+  local ip; ip=$(local_ip)
+  if [ -z "$ip" ]; then
+    [ "$interactive" = 1 ] && dialog "$(L 'Kein lokales Netzwerk gefunden. Ist das WLAN verbunden?' 'No local network found. Is Wi-Fi connected?')"
+    return 1
+  fi
+
+  # Unknown network? Ask first – the bridge makes the service reachable for everyone on this network.
+  if [ "$LAN_ONLY" = 1 ] && ! is_trusted; then
+    [ "$interactive" = 1 ] || return 1
+    local choice
+    choice=$(ui "button returned of (display dialog \"$(L 'Dieses Netzwerk ist noch nicht als vertrauenswürdig markiert.' 'This network is not marked as trusted yet.')\n\n$(L "Alle Geräte in diesem Netzwerk können $SERVICE_NAME dann erreichen (die Anmeldung bleibt natürlich nötig). Starte die Brücke nur in Netzwerken, denen du vertraust – nicht im Café oder Hotel." "Every device on this network will be able to reach $SERVICE_NAME (its login is still required). Only start the bridge on networks you trust – not in cafés or hotels.")\" with title \"TailBridge\" @ICON@ buttons {\"$(L Abbrechen Cancel)\", \"$(L 'Nur dieses Mal' 'Just this once')\", \"$(L 'Vertrauen & starten' 'Trust & start')\"} default button 3 cancel button 1)") || return 0
+    case "$choice" in
+      "$(L 'Vertrauen & starten' 'Trust & start')") do_trust ask ;;
+      "$(L 'Nur dieses Mal' 'Just this once')") ;;
+      *) return 0 ;;
+    esac
+  fi
+
+  # Connect Tailscale only if needed, then wait until the service answers
+  if ! ts_connected; then
+    open -ga Tailscale 2>/dev/null
+    [ -n "$TS" ] && "$TS" up >/dev/null 2>&1 &
+  fi
+  local host port ok choice tries=10
+  [ "$interactive" = 1 ] || tries=5
+  while true; do
+    host=$(target_host); port=$(target_port); ok=0
+    for _ in $(seq 1 "$tries"); do
+      if nc -z -G 2 "$host" "$port" >/dev/null 2>&1; then ok=1; break; fi
+      sleep 1
+    done
+    [ "$ok" -eq 1 ] && break
+    [ "$interactive" = 1 ] || return 1
+    choice=$(ui "button returned of (display dialog \"$(L "$SERVICE_NAME ($host, Port $port) ist nicht erreichbar." "$SERVICE_NAME ($host, port $port) is not reachable.")\n\n$(L 'Ist Tailscale verbunden und läuft der Server? Oder stimmen Adresse/Port nicht?' 'Is Tailscale connected and the server running? Or is the address/port wrong?')\" with title \"TailBridge\" @ICON@ buttons {\"$(L Abbrechen Cancel)\", \"$(L 'Nochmal versuchen' 'Try again')\", \"$(L 'Adresse ändern' 'Change address')\"} default button 2)")
+    case "$choice" in
+      "$(L 'Adresse ändern' 'Change address')") ask_target || return 0 ;;
+      "$(L 'Nochmal versuchen' 'Try again')") ;;
+      *) return 0 ;;
+    esac
+  done
+
+  # Start the bridge: listen only on the LAN address and only accept clients from the local subnet
+  # (or from one locked device)
+  local lp opts range spid
+  lp=$(listen_port); opts="fork,reuseaddr"
+  if [ "$LAN_ONLY" = 1 ]; then
+    if [ -f "$STATE/lock" ]; then range="$(cat "$STATE/lock")/32"; else range=$(lan_cidr); fi
+    opts="$opts,bind=$ip"; [ -n "$range" ] && opts="$opts,range=$range"
+  elif [ -f "$STATE/lock" ]; then
+    opts="$opts,range=$(cat "$STATE/lock")/32"
+  fi
+  nohup socat "TCP-LISTEN:$lp,$opts" "TCP:$host:$port" >/dev/null 2>&1 &
+  spid=$!
+  nohup caffeinate -i -w "$spid" >/dev/null 2>&1 &
+  sleep 1
+  if ! kill -0 "$spid" 2>/dev/null; then
+    [ "$interactive" = 1 ] && dialog "$(L "Die Brücke konnte nicht gestartet werden. Ist Port $lp auf diesem Mac schon belegt?" "The bridge could not be started. Is port $lp already in use on this Mac?")"
+    return 1
+  fi
+  [ -f "$STATE/started" ] || date +%s > "$STATE/started"
+  network_id > "$STATE/network"; printf '%s' "$ip" > "$STATE/ip"
+  rm -f "$STATE/manual-stop"
+  [ "$AUTO_STOP_ON_LEAVE" = 1 ] && nohup /bin/bash "$SELF" _watchdog "$spid" >/dev/null 2>&1 &
+
+  local url; url=$(tv_url)
+  case "$mode" in
+    restart) ;;
+    quiet|auto)
+      printf '%s' "$url" | pbcopy
+      notify "$(L 'Brücke läuft' 'Bridge running')" "$(L "Adresse für den Fernseher: $url – in die Zwischenablage kopiert." "Address for your TV: $url – copied to the clipboard.")" ;;
+    *)
+      printf '%s' "$url" | pbcopy
+      dialog "$(L 'Die Brücke läuft.' 'The bridge is running.')\n\n$(L "In der $SERVICE_NAME-App auf dem Fernseher eingeben" "Enter in the $SERVICE_NAME app on your TV"):\n\n$url\n\n$(L 'Die Adresse ist schon in der Zwischenablage. Zum Beenden nochmal auf TailBridge klicken.' 'The address is already on your clipboard. Click TailBridge again to stop.')" ;;
+  esac
+  return 0
+}
+
+# Background watchdog: stops the bridge when this Mac leaves the network,
+# and rebinds it when only the local IP changed (e.g. after switching to the fixed-IP location).
+do_watchdog() {
+  local spid="$1" start_net start_ip now_net now_ip
+  start_net=$(cat "$STATE/network" 2>/dev/null); start_ip=$(cat "$STATE/ip" 2>/dev/null)
+  while kill -0 "$spid" 2>/dev/null; do
+    sleep 15
+    kill -0 "$spid" 2>/dev/null || exit 0
+    now_net=$(network_id); now_ip=$(local_ip)
+    [ "$now_net" = "$start_net" ] && [ "$now_ip" = "$start_ip" ] && continue
+    sleep 10                                 # give Wi-Fi time to reconnect
+    kill -0 "$spid" 2>/dev/null || exit 0
+    now_net=$(network_id); now_ip=$(local_ip)
+    [ -z "$now_net" ] && continue            # no network right now (e.g. Wi-Fi reconnecting)
+    if [ "$now_net" != "$start_net" ]; then
+      do_stop silent
+      notify "$(L 'Brücke automatisch gestoppt' 'Bridge stopped automatically')" "$(L 'Dein Mac hat das Netzwerk verlassen.' 'Your Mac left the network.')"
+      exit 0
+    elif [ -n "$now_ip" ] && [ "$now_ip" != "$start_ip" ]; then
+      kill_bridge
+      do_start restart && notify "$(L 'Neue Adresse für den Fernseher' 'New address for your TV')" "$(tv_url)"
+      exit 0
+    fi
+  done
+}
+
+do_timer() {
+  local min="$1" end
+  printf '%s' "$min" | grep -Eq '^[0-9]+$' || return 0
+  is_running || return 0
+  timer_off
+  end=$(( $(date +%s) + min * 60 ))
+  nohup /bin/bash -c "sleep $(( min * 60 )); /bin/bash '$SELF' stop quiet" >/dev/null 2>&1 &
+  echo "$! $end" > "$STATE/timer"
+  notify "$(L "Auto-Stopp um $(date -r "$end" +%H:%M) Uhr" "Auto-stop at $(date -r "$end" +%H:%M)")" "$(L 'Danach wird die Brücke automatisch beendet.' 'The bridge will stop automatically.')"
+}
+
+do_lock() {  # do_lock IP – only allow this one device
+  valid_ip "$1" || { echo "Invalid IP: $1"; return 1; }
+  is_running || return 0
+  printf '%s' "$1" > "$STATE/lock"
+  kill_bridge; do_start restart
+  notify "$(L 'Nur noch ein Gerät erlaubt' 'Only one device allowed')" "$(L "Zugriff nur noch für $1." "Access only for $1.")"
+}
+do_unlock() {
+  [ -f "$STATE/lock" ] || return 0
+  rm -f "$STATE/lock"
+  is_running && { kill_bridge; do_start restart; }
+  notify "$(L 'Sperre aufgehoben' 'Lock removed')" "$(L 'Alle Geräte im lokalen Netzwerk sind wieder erlaubt.' 'All devices on the local network are allowed again.')"
+}
+
+do_target() { with_restart ask_target && notify "$(L 'Ziel gespeichert' 'Target saved')" "$TARGET"; }
+
+# ---------------------------------------------------------------- networks
+do_trust() {  # do_trust [ask]
+  local n name; n=$(network_id)
+  [ -n "$n" ] || { dialog "$(L 'Kein Netzwerk gefunden.' 'No network found.')"; return 0; }
+  name=$(net_name "$n")
+  if [ -z "$name" ]; then
+    name=$(ask_text "$(L 'Wie soll dieses Netzwerk heißen? (z. B. Eltern, Freunde)' 'What should this network be called? (e.g. Parents, Friends)')" "$(L 'Netzwerk' 'Network') $(gateway)" "$(L Speichern Save)") || name="$(L 'Netzwerk' 'Network') $(gateway)"
+    name=$(clean_text "$name"); [ -n "$name" ] || name="$(L 'Netzwerk' 'Network') $(gateway)"
+    set_net_name "$n" "$name"
+  fi
+  is_trusted "$n" || { TRUSTED_NETWORKS="${TRUSTED_NETWORKS:+$TRUSTED_NETWORKS }$n"; conf_set TRUSTED_NETWORKS "$TRUSTED_NETWORKS"; }
+  [ "$1" = ask ] || notify "$(L 'Netzwerk ist jetzt vertrauenswürdig' 'Network is now trusted')" "$name"
+}
+forget_net() {  # forget_net MAC
+  local new="" x name; name=$(net_name "$1")
+  for x in $TRUSTED_NETWORKS; do [ "$x" = "$1" ] || new="${new:+$new }$x"; done
+  TRUSTED_NETWORKS="$new"; conf_set TRUSTED_NETWORKS "$new"
+  set_net_name "$1" ""
+  notify "$(L 'Netzwerk vergessen' 'Network forgotten')" "${name:-$1}"
+}
+rename_net() {  # rename_net MAC
+  local name
+  name=$(ask_text "$(L 'Neuer Name für dieses Netzwerk:' 'New name for this network:')" "$(net_name "$1")" "$(L Speichern Save)") || return 0
+  name=$(clean_text "$name"); [ -n "$name" ] && set_net_name "$1" "$name"
+}
+
+# Runs a command as administrator: Touch ID (sudo_local), otherwise the macOS password dialog.
+as_admin() {  # as_admin "shell command" "prompt"
+  sudo /bin/sh -c "$1" </dev/null >/dev/null 2>&1 && return 0
+  osascript -e "do shell script \"$1\" with administrator privileges with prompt \"$2\"" >/dev/null 2>&1
+}
+
+do_fixed_setup() {
+  local svc ip name gw
+  svc=$(wifi_service); ip=$(local_ip); gw=$(gateway)
+  [ -n "$svc" ] && [ -n "$ip" ] || { dialog "$(L 'Kein WLAN gefunden.' 'No Wi-Fi found.')"; return 0; }
+  name="${FIXED_LOCATION:-TailBridge}"
+  ip=$(ask_text "$(L "Feste IP-Adresse für deinen Mac in diesem Netzwerk (Router $gw).\n\nAm besten eine Adresse, die der Router nicht automatisch vergibt." "Fixed IP address for your Mac on this network (router $gw).\n\nIdeally an address your router does not hand out automatically.")" "$ip" "$(L Einrichten 'Set up')") || return 0
+  valid_ip "$ip" || { dialog "$(L 'Ungültige IP-Adresse.' 'Invalid IP address.')"; return 0; }
+  local cmd="/usr/sbin/networksetup -listlocations | grep -qxF '$name' || /usr/sbin/networksetup -createlocation '$name' populate; /usr/sbin/networksetup -switchtolocation '$name'; /usr/sbin/networksetup -setmanualwithdhcprouter '$svc' $ip"
+  as_admin "$cmd" "$(L "TailBridge möchte das Netzwerkprofil „$name“ mit fester IP einrichten." "TailBridge wants to set up the network location '$name' with a fixed IP.")" || return 0
+  FIXED_LOCATION="$name"; FIXED_IP="$ip"; FIXED_NETWORK=$(network_id)
+  conf_set FIXED_LOCATION "$name"; conf_set FIXED_IP "$ip"; conf_set FIXED_NETWORK "$FIXED_NETWORK"
+  conf_set HOME_LOCATION "$HOME_LOCATION"
+  notify "$(L 'Feste IP eingerichtet' 'Fixed IP set up')" "$(L "Profil „$name“ mit $ip ist aktiv." "Location '$name' with $ip is active.")"
+}
+
+do_location() {  # do_location fixed|home
+  local target label switched=0
+  case "$1" in
+    fixed) target="$FIXED_LOCATION"; label="$FIXED_LOCATION${FIXED_IP:+ ($FIXED_IP)}" ;;
+    home)  target="$HOME_LOCATION";  label="$(L 'Automatisch' 'Automatic')" ;;
+    *) return 0 ;;
+  esac
+  [ -n "$target" ] || return 0
+  networksetup -listlocations 2>/dev/null | grep -qxF "$target" || { dialog "$(L "Das Netzwerkprofil „$target“ gibt es nicht." "The network location '$target' does not exist.")"; return 0; }
+  [ "$(networksetup -getcurrentlocation 2>/dev/null)" = "$target" ] && return 0
+  # 1) Touch ID with the TailBridge icon, then switch via scselect (no admin rights needed)
+  if [ -x "$AUTH" ]; then
+    "$AUTH" "$(L "zum Netzwerkprofil „$label“ zu wechseln" "switch to the network location '$label'")"
+    case $? in
+      0) /usr/sbin/scselect "$target" >/dev/null 2>&1
+         [ "$(networksetup -getcurrentlocation 2>/dev/null)" = "$target" ] && switched=1 ;;
+      1) return 0 ;;
+    esac
+  fi
+  # 2) fallback: sudo (Touch ID if enabled) or the macOS password dialog
+  [ "$switched" -eq 1 ] || as_admin "/usr/sbin/networksetup -switchtolocation '$target'" \
+      "$(L "TailBridge möchte zum Netzwerkprofil „$label“ wechseln." "TailBridge wants to switch to the network location '$label'.")" || return 0
+  notify "$(L 'Netzwerkprofil' 'Network location'): $label" "$(L 'Das WLAN verbindet sich kurz neu.' 'Wi-Fi reconnects for a moment.')"
+}
+
+# ---------------------------------------------------------------- update
+do_update() {
+  local repo; repo=$(cat "$APP_SUPPORT/repo" 2>/dev/null)
+  if [ -z "$repo" ] || [ ! -d "$repo/.git" ]; then
+    echo "TailBridge was not installed from a git clone – download the latest version from GitHub and run ./install.sh."
+    return 1
+  fi
+  echo "Updating TailBridge in $repo …"
+  git -C "$repo" pull --ff-only || { echo "git pull failed."; return 1; }
+  "$repo/install.sh" --yes
+}
+
+# ---------------------------------------------------------------- status & doctor
+do_status() {
+  if is_running; then echo "running  $(tv_url)  ->  $TARGET$( [ -f "$STATE/lock" ] && echo "  (locked to $(cat "$STATE/lock"))")"
+  else echo "stopped  (target: ${TARGET:-not set})"; fi
+  local n; n=$(network_id)
+  echo "network  $(net_name "$n")  $(is_trusted "$n" && echo trusted || echo untrusted)  location: $(networksetup -getcurrentlocation 2>/dev/null)"
+}
+
+do_doctor() {
+  local good=0 bad=0 n lp
+  pass() { printf '  \033[32m✓\033[0m %s\n' "$1"; good=$((good + 1)); }
+  fail() { printf '  \033[31m✗\033[0m %s\n' "$1"; [ -n "$2" ] && printf '      → %s\n' "$2"; bad=$((bad + 1)); }
+  info() { printf '  · %s\n' "$1"; }
+  mask_mac() { printf '%s' "$1" | awk -F: 'NF==6{print $1":"$2":**:**:**:"$6; next}{print}'; }
+  mask_ip()  { printf '%s' "$1" | awk -F. 'NF==4{print $1"."$2".x."$4; next}{print}'; }
+  lp=$(listen_port); n=$(network_id)
+
+  echo "TailBridge $VERSION – doctor   ($(sw_vers -productName 2>/dev/null) $(sw_vers -productVersion 2>/dev/null), $(uname -m))"
+  echo "(MAC addresses and tailnet IPs are partly masked, so you can paste this into a GitHub issue.)"
+  echo ""; echo "Installation"
+  [ -x "$APP_SUPPORT/bin/tailbridge" ] && pass "files in ~/Library/Application Support/TailBridge" || fail "files missing" "run ./install.sh"
+  { [ -d /Applications/TailBridge.app ] || [ -d "$HOME/Applications/TailBridge.app" ]; } && pass "TailBridge.app" || fail "TailBridge.app missing" "run ./install.sh"
+  [ -d "$NOTIFIER" ] && pass "notification helper" || fail "notification helper missing" "run ./install.sh"
+  [ -x "$AUTH" ] && pass "Touch ID helper" || info "Touch ID helper not built (optional: xcode-select --install, then ./install.sh)"
+  grep -qs '^auth.*pam_tid' /etc/pam.d/sudo_local && pass "Touch ID for sudo enabled" || info "Touch ID for sudo not enabled (optional, see README)"
+  command -v socat >/dev/null && pass "socat $(socat -V 2>/dev/null | awk '/socat version/{print $3; exit}')" || fail "socat missing" "brew install socat"
+  command -v qrencode >/dev/null && pass "qrencode" || info "qrencode missing (only needed for QR codes)"
+
+  echo ""; echo "Menu bar"
+  if [ -d /Applications/SwiftBar.app ]; then
+    pass "SwiftBar installed"
+    pgrep -x SwiftBar >/dev/null && pass "SwiftBar running" || fail "SwiftBar not running" "open -a SwiftBar"
+    local pd; pd=$(defaults read com.ameba.SwiftBar PluginDirectory 2>/dev/null)
+    [ -n "$pd" ] && [ -e "$pd/tailbridge.10s.sh" ] && pass "plugin found in SwiftBar folder" || fail "plugin not in SwiftBar folder (${pd:-not set})" "run ./install.sh"
+  else
+    info "SwiftBar not installed (menu bar icon unavailable)"
+  fi
+
+  echo ""; echo "Tailscale & service"
+  [ -n "$TS" ] && pass "Tailscale found" || fail "Tailscale not found" "https://tailscale.com/download"
+  ts_connected && pass "Tailscale connected (this Mac: $(mask_ip "$("$TS" ip -4 2>/dev/null | head -1)"))" || fail "Tailscale not connected" "open the Tailscale app and log in"
+  if [ -z "$TARGET" ]; then
+    fail "no target set" "tailbridge target"
+  else
+    local h p; h=$(target_host); p=$(target_port)
+    info "target: $SERVICE_NAME at $(mask_ip "$h"):$p"
+    if ts_connected; then
+      local pg; pg=$("$TS" ping -c 1 --timeout 3s "$h" 2>/dev/null | grep -m1 pong)
+      case "$pg" in *DERP*) info "Tailscale path: via relay (slower) – $(printf '%s' "$pg" | grep -oE 'in [0-9.]+ ?ms')" ;;
+                    "") fail "server does not answer Tailscale ping" "is the server online in your tailnet?" ;;
+                    *) pass "Tailscale path: direct – $(printf '%s' "$pg" | grep -oE 'in [0-9.]+ ?ms')" ;; esac
+    fi
+    nc -z -G 3 "$h" "$p" >/dev/null 2>&1 && pass "service answers on port $p" || fail "service does not answer on port $p" "check the port (nc -vz <server> <port>), many NAS systems use other ports"
+  fi
+
+  echo ""; echo "Local network"
+  local ip; ip=$(local_ip)
+  [ -n "$ip" ] && pass "interface $(lan_iface), address $ip, subnet $(lan_cidr)" || fail "no local network" "connect Wi-Fi or Ethernet"
+  [ -n "$n" ] && info "router $(gateway) ($(mask_mac "$n"))$( [ -n "$(net_name "$n")" ] && echo " – \"$(net_name "$n")\"")"
+  is_trusted "$n" && pass "network is trusted" || info "network is not trusted (TailBridge asks before starting)"
+  info "network location: $(networksetup -getcurrentlocation 2>/dev/null)$( [ -n "$FIXED_LOCATION" ] && echo " (fixed-IP location: $FIXED_LOCATION / $FIXED_IP)")"
+  if [ -n "$FIXED_LOCATION" ] && [ "$(networksetup -getcurrentlocation 2>/dev/null)" = "$FIXED_LOCATION" ] && [ -n "$FIXED_NETWORK" ] && [ "$n" != "$FIXED_NETWORK" ]; then
+    fail "fixed-IP location active on another network" "tailbridge location home"
+  fi
+
+  echo ""; echo "Bridge"
+  if is_running; then
+    pass "running on port $lp – $(tv_url)$( [ -f "$STATE/lock" ] && echo " (locked to $(cat "$STATE/lock"))")"
+    lsof -nP -iTCP:"$lp" -sTCP:LISTEN >/dev/null 2>&1 && pass "listening" || fail "process runs but does not listen" "tailbridge stop && tailbridge start"
+  else
+    info "not running"
+    lsof -nP -iTCP:"$lp" -sTCP:LISTEN >/dev/null 2>&1 && fail "port $lp is used by another program" "choose another port in the settings"
+  fi
+  info "settings: LAN_ONLY=$LAN_ONLY AUTO_STOP_ON_LEAVE=$AUTO_STOP_ON_LEAVE AUTO_START=$AUTO_START LISTEN_PORT=$lp LANGUAGE=${LANGUAGE:-auto}"
+
+  echo ""
+  if [ "$bad" -eq 0 ]; then printf '\033[32mEverything looks good.\033[0m (%s checks passed)\n' "$good"
+  else printf '\033[31m%s problem(s) found\033[0m, %s checks passed.\n' "$bad" "$good"; fi
+}
+
+# ---------------------------------------------------------------- entry point
+case "${1:-toggle}" in
+  toggle)          if is_running; then do_stop; else do_start; fi ;;
+  start)           do_start "$2" ;;
+  stop)            do_stop "$2" ;;
+  status)          do_status ;;
+  doctor)          do_doctor ;;
+  target)          do_target ;;
+  set-name)        do_set_name ;;
+  set-port)        do_set_port ;;
+  toggle-setting)  do_toggle_setting "$2" ;;
+  language)        do_language "$2" ;;
+  timer)           do_timer "$2" ;;
+  timer-off)       timer_off; notify "$(L 'Auto-Stopp abgebrochen' 'Auto-stop cancelled')" "$(L 'Die Brücke läuft weiter.' 'The bridge keeps running.')" ;;
+  copy)            url=$(tv_url); printf '%s' "$url" | pbcopy; notify "$(L 'Adresse kopiert' 'Address copied')" "$url" ;;
+  lock)            do_lock "$2" ;;
+  unlock)          do_unlock ;;
+  trust)           do_trust ;;
+  untrust)         forget_net "$(network_id)" ;;
+  forget-network)  forget_net "$2" ;;
+  rename-network)  rename_net "$2" ;;
+  fixed-ip-setup)  do_fixed_setup ;;
+  location)        do_location "$2" ;;
+  tailscale-up)    open -ga Tailscale 2>/dev/null; [ -n "$TS" ] && "$TS" up >/dev/null 2>&1; notify "$(L 'Tailscale wird verbunden' 'Connecting Tailscale')" "…" ;;
+  update)          do_update ;;
+  _watchdog)       do_watchdog "$2" ;;
+  version|-v|--version) echo "TailBridge $VERSION" ;;
+  help|-h|--help)  awk 'NR>1 && /^#/{sub(/^# ?/,""); print; next} NR>1{exit}' "$SELF" ;;
+  *)               echo "Unknown command: $1 (see: tailbridge help)"; exit 1 ;;
+esac
+exit 0
