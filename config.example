@@ -21,6 +21,12 @@ AUTO_STOP_ON_LEAVE=1
 #     It won't restart on a network where you stopped it yourself.
 AUTO_START=0
 
+# 1 = keep the Mac awake while the bridge runs, even with the lid closed (display turns off).
+#     Needs a one-time permission that only allows "pmset -a disablesleep 0/1".
+KEEP_AWAKE_LID=0
+# 1 = only stay awake while the power adapter is connected
+AWAKE_ONLY_ON_POWER=0
+
 # Router MAC addresses of networks you trust and their names (managed via the menu)
 TRUSTED_NETWORKS=""
 NETWORK_NAMES=""
@@ -30,6 +36,9 @@ FIXED_LOCATION=""
 FIXED_IP=""
 FIXED_NETWORK=""
 HOME_LOCATION="Automatic"
+# 1 = switch to the fixed-IP location on its network by itself, and back to "Automatic" elsewhere.
+#     (Switching back elsewhere always happens – a fixed IP breaks Wi-Fi on other networks.)
+AUTO_LOCATION=1
 
 # Language of dialogs and menu: "de", "en" or empty (= system language)
 LANGUAGE=""

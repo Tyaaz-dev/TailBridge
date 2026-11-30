@@ -46,6 +46,7 @@ For the TV it looks like Jellyfin is running on your Mac. Nothing is reachable f
 - **Safe by default** – only devices in the local subnet can connect, unknown networks need confirmation, and the bridge stops automatically when you leave the network
 - **Trusted networks** with names – and optional **auto-start** when you arrive (e.g. at your parents')
 - **"Only allow this device"** – lock the bridge to your TV with one click
+- **Keeps running with the lid closed** (optional) – the display turns off, the bridge keeps going; sleep is allowed again as soon as the bridge stops
 - **Auto-stop timer** – 1–4 hours
 - **Fixed IP for one network** (optional) – your TV always finds the Mac at the same address; TailBridge warns you if the profile is still active somewhere else
 - **Touch ID** for switching network profiles
@@ -95,6 +96,7 @@ sed "s/^#auth/auth/" /etc/pam.d/sudo_local.template | sudo tee /etc/pam.d/sudo_l
 4. Done. Stop it from the menu, set an auto-stop timer, or simply leave – TailBridge stops by itself.
 
 > **Tip:** Use **Network → Set up a fixed IP for this network** once. Your Mac then always gets the same address there, and the TV remembers the server for good.
+> TailBridge switches to that fixed IP by itself when you arrive, and back to "Automatic" everywhere else – a fixed IP would break Wi-Fi on other networks.
 > Turn on **Settings → Start automatically on trusted networks**, and the bridge is ready as soon as you open your Mac there.
 
 ### Command line
@@ -126,6 +128,15 @@ TailBridge makes one service from your tailnet reachable for **devices on the lo
 ## Your own icons
 
 Put `AppIcon.icns`, `menubar-on.png` and `menubar-off.png` (36×36 px template images, 144 dpi) into a `custom-icons/` folder next to `install.sh` – or into `~/.config/tailbridge/icons/` – and run `./install.sh` again. The folder is ignored by git.
+
+## Lid closed
+
+macOS can only keep the whole Mac awake, not a single app. With **Settings → Keep running with the lid closed**, TailBridge
+disables lid-close sleep (`pmset disablesleep`) **only while the bridge runs**, turns the display off when you close the lid,
+and switches sleep back on with every stop – manual, timer, leaving the network or a crash. Optionally only on the power adapter.
+
+The first time, TailBridge asks for a one-time permission: a file `/etc/sudoers.d/tailbridge` that allows exactly
+`pmset -a disablesleep 0` and `pmset -a disablesleep 1` without a password – nothing else. `./uninstall.sh` removes it.
 
 ## Settings
 

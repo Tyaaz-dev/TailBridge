@@ -1,6 +1,6 @@
 #!/bin/bash
 # <xbar.title>TailBridge</xbar.title>
-# <xbar.version>1.0.0</xbar.version>
+# <xbar.version>1.1.0</xbar.version>
 # <xbar.desc>Bridge a service from your Tailscale network into the local network</xbar.desc>
 # <xbar.dependencies>socat, tailscale</xbar.dependencies>
 # <swiftbar.hideAbout>true</swiftbar.hideAbout>
@@ -21,8 +21,8 @@ TS="/Applications/Tailscale.app/Contents/MacOS/Tailscale"
 GREEN="#34C759"; GRAY="#8E8E93"; ORANGE="#FF9F0A"; RED="#FF453A"
 VERSION=$(awk -F'"' '/^VERSION=/{print $2; exit}' "$APP_SUPPORT/bin/tailbridge" 2>/dev/null)
 
-SERVICE_NAME="Jellyfin"; TARGET=""; LISTEN_PORT=""; LAN_ONLY=1; AUTO_STOP_ON_LEAVE=1; AUTO_START=0
-TRUSTED_NETWORKS=""; NETWORK_NAMES=""; FIXED_LOCATION=""; FIXED_IP=""; FIXED_NETWORK=""; HOME_LOCATION="Automatic"; LANGUAGE=""
+SERVICE_NAME="Jellyfin"; TARGET=""; LISTEN_PORT=""; LAN_ONLY=1; AUTO_STOP_ON_LEAVE=1; AUTO_START=0; KEEP_AWAKE_LID=0; AWAKE_ONLY_ON_POWER=0
+TRUSTED_NETWORKS=""; NETWORK_NAMES=""; FIXED_LOCATION=""; FIXED_IP=""; FIXED_NETWORK=""; HOME_LOCATION="Automatic"; AUTO_LOCATION=1; LANGUAGE=""
 [ -f "$CONF" ] && . "$CONF"
 
 LANG_DE=0
@@ -41,6 +41,9 @@ case "$TARGET" in *:*) RPORT="${TARGET##*:}" ;; *) RPORT=8096 ;; esac
 LPORT="${LISTEN_PORT:-$RPORT}"
 RUNNING=0; pgrep -f "socat TCP-LISTEN:${LPORT}," >/dev/null && RUNNING=1
 LOCK=""; [ "$RUNNING" -eq 1 ] && [ -f "$STATE/lock" ] && LOCK=$(cat "$STATE/lock")
+# safety net: never leave the Mac sleepless when the bridge is not running (e.g. after a crash or reboot)
+AWAKE=0; [ -f "$HOME/.config/tailbridge/awake-active" ] && AWAKE=1
+if [ "$AWAKE" -eq 1 ] && [ "$RUNNING" -eq 0 ]; then "$CORE" _awake-off >/dev/null 2>&1 & AWAKE=0; fi
 
 IFC=$(route -n get default 2>/dev/null | awk '/interface:/{print $2}')
 case "$IFC" in en*) ;; *) IFC=""; for n in 0 1 2 3 4 5 6 7 8; do ipconfig getifaddr "en$n" >/dev/null 2>&1 && { IFC="en$n"; break; }; done ;; esac
@@ -48,11 +51,42 @@ MYIP=""; [ -n "$IFC" ] && MYIP=$(ipconfig getifaddr "$IFC" 2>/dev/null)
 URL="http://${MYIP:-?}:${LPORT}"
 GW=""; [ -n "$IFC" ] && GW=$(route -n get -ifscope "$IFC" default 2>/dev/null | awk '/gateway:/{print $2}')
 [ -n "$GW" ] || GW=$(route -n get default 2>/dev/null | awk '/gateway:/{print $2}')
-NET=""; if [ -n "$GW" ]; then NET=$(arp -n "$GW" 2>/dev/null | awk '/ at /{print $4}'); case "$NET" in ""|*incomplete*) NET="$GW" ;; esac; fi
+NET=""; if [ -n "$GW" ]; then
+  NET=$(arp -n "$GW" 2>/dev/null | awk '/ at /{print $4}')
+  case "$NET" in ""|*incomplete*) ping -c 1 -t 1 "$GW" >/dev/null 2>&1; NET=$(arp -n "$GW" 2>/dev/null | awk '/ at /{print $4}') ;; esac
+  case "$NET" in ""|*incomplete*) NET="$GW" ;; esac
+fi
 TRUSTED=0; [ -n "$NET" ] && case " $TRUSTED_NETWORKS " in *" $NET "*) TRUSTED=1 ;; esac
 NETNAME=$(net_name "$NET")
 CURLOC=$(networksetup -getcurrentlocation 2>/dev/null)
 ON_FIXED_NET=0; [ -n "$FIXED_NETWORK" ] && [ "$NET" = "$FIXED_NETWORK" ] && ON_FIXED_NET=1
+HAVE_FIXED_LOC=0; [ -n "$FIXED_LOCATION" ] && networksetup -listlocations 2>/dev/null | grep -qxF "$FIXED_LOCATION" && HAVE_FIXED_LOC=1
+WRONG_LOC=0; [ "$HAVE_FIXED_LOC" -eq 1 ] && [ "$CURLOC" = "$FIXED_LOCATION" ] && [ "$ON_FIXED_NET" -eq 0 ] && WRONG_LOC=1
+
+# ---------------------------------------------------------------- automatic network location
+# A fixed IP only fits one network. Elsewhere it breaks Wi-Fi, so TailBridge switches back to
+# "Automatic" by itself (always). With AUTO_LOCATION=1 it also switches to the fixed IP on that network.
+# Waits until the situation is stable, and never right after a switch (Wi-Fi needs time to reconnect).
+if [ "$HAVE_FIXED_LOC" -eq 1 ] && [ -n "$FIXED_NETWORK" ]; then
+  NOW=$(date +%s); LAST_SW=$(cat "$STATE/loc-switched-at" 2>/dev/null || echo 0)
+  MANUAL=$(cat "$STATE/loc-manual" 2>/dev/null)
+  [ -n "$MANUAL" ] && [ -n "$NET" ] && [ "$MANUAL" != "$NET" ] && rm -f "$STATE/loc-manual" && MANUAL=""
+  since() { [ -f "$STATE/$1" ] || echo "$NOW" > "$STATE/$1"; echo $(( NOW - $(cat "$STATE/$1") )); }
+  if [ "$WRONG_LOC" -eq 1 ]; then
+    if [ $(( NOW - LAST_SW )) -ge 45 ] && [ "$(since loc-wrong-since)" -ge 30 ]; then
+      rm -f "$STATE/loc-wrong-since"; ( "$CORE" _loc-auto home >/dev/null 2>&1 & )
+    fi
+  else
+    rm -f "$STATE/loc-wrong-since"
+  fi
+  if [ "$AUTO_LOCATION" = 1 ] && [ "$CURLOC" != "$FIXED_LOCATION" ] && [ "$ON_FIXED_NET" -eq 1 ] && [ "$MANUAL" != "$NET" ]; then
+    if [ $(( NOW - LAST_SW )) -ge 45 ] && [ "$(since loc-right-since)" -ge 15 ]; then
+      rm -f "$STATE/loc-right-since"; ( "$CORE" _loc-auto fixed >/dev/null 2>&1 & )
+    fi
+  else
+    rm -f "$STATE/loc-right-since"
+  fi
+fi
 
 CLIENTS=""
 if [ "$RUNNING" -eq 1 ]; then
@@ -130,12 +164,13 @@ fi
 echo "---"
 
 # ---------------------------------------------------------------- hints
-if [ -n "$FIXED_LOCATION" ]; then
-  if [ "$CURLOC" = "$FIXED_LOCATION" ] && [ "$ON_FIXED_NET" -eq 0 ] && [ -n "$NET" ]; then
-    echo "$(L 'Feste-IP-Profil aktiv, aber anderes Netz' 'Fixed-IP location active on another network') | sfimage=exclamationmark.triangle.fill sfcolor=$ORANGE"
-    act "-- $(L 'Zu „Automatisch“ wechseln' 'Switch to "Automatic"')" location home "" house
+if [ "$HAVE_FIXED_LOC" -eq 1 ]; then
+  if [ "$WRONG_LOC" -eq 1 ]; then
+    echo "$(L "Feste IP ($FIXED_LOCATION) passt nicht zu diesem Netz" "Fixed IP ($FIXED_LOCATION) doesn't fit this network") | sfimage=exclamationmark.triangle.fill sfcolor=$ORANGE"
+    echo "-- $(L 'TailBridge wechselt gleich automatisch zurück.' 'TailBridge switches back automatically in a moment.') | size=11 color=$GRAY"
+    act "-- $(L 'Jetzt zu „Automatisch“ wechseln' 'Switch to "Automatic" now')" _loc-auto home "" house
     echo "---"
-  elif [ "$CURLOC" != "$FIXED_LOCATION" ] && [ "$ON_FIXED_NET" -eq 1 ]; then
+  elif [ "$CURLOC" != "$FIXED_LOCATION" ] && [ "$ON_FIXED_NET" -eq 1 ] && [ "$AUTO_LOCATION" != 1 ]; then
     act "$(L "Feste IP aktivieren ($FIXED_IP)" "Activate fixed IP ($FIXED_IP)")" location fixed "" pin.fill "sfcolor=$ORANGE"
     echo "---"
   fi
@@ -184,6 +219,13 @@ if [ "$RUNNING" -eq 1 ]; then
     echo "$(L 'Noch kein Gerät verbunden' 'No device connected yet') | sfimage=person.2 sfcolor=$GRAY"
   fi
 
+  if [ "$KEEP_AWAKE_LID" = 1 ]; then
+    if [ "$AWAKE" -eq 1 ]; then
+      echo "$(L 'Läuft auch bei zugeklapptem Mac weiter' 'Keeps running with the lid closed') | sfimage=laptopcomputer sfcolor=$GREEN"
+    else
+      echo "$(L 'Deckel zu = Ruhezustand (nur am Netzteil wach)' 'Lid closed = sleep (awake only on power)') | sfimage=laptopcomputer sfcolor=$GRAY"
+    fi
+  fi
   if [ -f "$STATE/timer" ]; then
     END=$(awk '{print $2}' "$STATE/timer")
     echo "$(L "Auto-Stopp um $(date -r "$END" +%H:%M)" "Auto-stop at $(date -r "$END" +%H:%M)") | sfimage=timer sfcolor=$ORANGE"
@@ -223,15 +265,20 @@ if [ -n "$NET" ]; then
   else
     act "-- $(L 'Diesem Netzwerk vertrauen …' 'Trust this network …')" trust "" "" checkmark.shield
   fi
-  echo "-----"
-  if [ -n "$FIXED_LOCATION" ] && networksetup -listlocations 2>/dev/null | grep -qxF "$FIXED_LOCATION"; then
-    echo "-- $(L 'Netzwerkprofil' 'Network location') | size=11 color=$GRAY"
-    echo "-- $(L 'Automatisch' 'Automatic') | bash=\"$CORE\" param1=location param2=home terminal=false refresh=true $(chk "$CURLOC" "$HOME_LOCATION")"
-    echo "-- $FIXED_LOCATION · $(L 'feste IP' 'fixed IP') $FIXED_IP | bash=\"$CORE\" param1=location param2=fixed terminal=false refresh=true $(chk "$CURLOC" "$FIXED_LOCATION")"
-    act "-- $(L 'Feste IP neu einrichten …' 'Set up fixed IP again …')" fixed-ip-setup "" "" pin
-  else
+  if [ "$HAVE_FIXED_LOC" -eq 0 ]; then
+    echo "-----"
     act "-- $(L 'Feste IP für dieses Netzwerk einrichten …' 'Set up a fixed IP for this network …')" fixed-ip-setup "" "" pin
   fi
+fi
+if [ "$HAVE_FIXED_LOC" -eq 1 ]; then
+  if [ "$CURLOC" = "$FIXED_LOCATION" ]; then PL="$FIXED_LOCATION ($FIXED_IP)"; else PL="$(L 'Automatisch' 'Automatic')"; fi
+  echo "$(L 'Netzwerkprofil' 'Network location'): $PL | sfimage=pin"
+  echo "-- $(L 'Automatisch' 'Automatic') | bash=\"$CORE\" param1=location param2=home terminal=false refresh=true $(chk "$CURLOC" "$HOME_LOCATION")"
+  echo "-- $FIXED_LOCATION · $(L 'feste IP' 'fixed IP') $FIXED_IP | bash=\"$CORE\" param1=location param2=fixed terminal=false refresh=true $(chk "$CURLOC" "$FIXED_LOCATION")"
+  echo "-----"
+  act "-- $(L 'Automatisch wechseln' 'Switch automatically')" toggle-setting AUTO_LOCATION "" "" "$(chk "$AUTO_LOCATION" 1)"
+  echo "-- $(L "„${FIXED_LOCATION}“ im passenden Netzwerk, sonst „Automatisch“" "\"$FIXED_LOCATION\" on its network, \"Automatic\" elsewhere") | size=11 color=$GRAY"
+  act "-- $(L 'Feste IP neu einrichten …' 'Set up fixed IP again …')" fixed-ip-setup "" "" pin
 fi
 echo "---"
 
@@ -246,6 +293,8 @@ echo "-- $(L 'Verhalten' 'Behaviour') | size=11 color=$GRAY"
 act "-- $(L 'Nur lokales Netzwerk erlauben' 'Allow local network only')" toggle-setting LAN_ONLY "" "" "$(chk "$LAN_ONLY" 1)"
 act "-- $(L 'Automatisch stoppen beim Verlassen' 'Stop automatically when leaving')" toggle-setting AUTO_STOP_ON_LEAVE "" "" "$(chk "$AUTO_STOP_ON_LEAVE" 1)"
 act "-- $(L 'Automatisch starten in vertrauten Netzwerken' 'Start automatically on trusted networks')" toggle-setting AUTO_START "" "" "$(chk "$AUTO_START" 1)"
+act "-- $(L 'Weiterlaufen bei zugeklapptem Mac' 'Keep running with the lid closed')" toggle-setting KEEP_AWAKE_LID "" "" "$(chk "$KEEP_AWAKE_LID" 1)"
+[ "$KEEP_AWAKE_LID" = 1 ] && act "-- $(L '   … nur am Netzteil' '   … only on power adapter')" toggle-setting AWAKE_ONLY_ON_POWER "" "" "$(chk "$AWAKE_ONLY_ON_POWER" 1)"
 echo "-----"
 echo "-- $(L 'Sprache' 'Language') | sfimage=globe"
 act "---- $(L 'Automatisch (System)' 'Automatic (system)')" language auto "" "" "$(chk "$LANGUAGE" "")"

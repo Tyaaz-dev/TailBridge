@@ -15,14 +15,16 @@
 #   tailbridge trust | untrust       trust / forget the current network
 #   tailbridge fixed-ip-setup        create a network location with a fixed IP for the current network
 #   tailbridge location fixed|home   switch the network location (Touch ID)
-#   tailbridge toggle-setting KEY    switch LAN_ONLY, AUTO_STOP_ON_LEAVE or AUTO_START on/off
+#   tailbridge toggle-setting KEY    switch LAN_ONLY, AUTO_STOP_ON_LEAVE, AUTO_START,
+#                                    KEEP_AWAKE_LID, AWAKE_ONLY_ON_POWER or AUTO_LOCATION on/off
 #   tailbridge language auto|de|en   set the language
+#   tailbridge lid-permission        one-time permission so the Mac can stay awake with the lid closed
 #   tailbridge update                update from GitHub (if installed from a git clone)
 #   tailbridge version | help
 #
 # MIT License – see LICENSE
 
-VERSION="1.0.0"
+VERSION="1.1.0"
 export PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 
 APP_SUPPORT="$HOME/Library/Application Support/TailBridge"
@@ -44,12 +46,15 @@ LISTEN_PORT=""                 # port on this Mac (default: same as the target p
 LAN_ONLY=1                     # 1 = only devices in the local subnet may connect
 AUTO_STOP_ON_LEAVE=1           # 1 = stop automatically when this Mac leaves the network
 AUTO_START=0                   # 1 = start automatically on trusted networks (needs the menu bar)
+KEEP_AWAKE_LID=0               # 1 = keep the Mac awake while the bridge runs, even with the lid closed
+AWAKE_ONLY_ON_POWER=0          # 1 = only stay awake while the power adapter is connected
 TRUSTED_NETWORKS=""            # space-separated router MAC addresses
 NETWORK_NAMES=""               # "mac|Name;mac|Name"
 FIXED_LOCATION=""              # name of the macOS network location with a fixed IP (optional)
 FIXED_IP=""                    # the fixed IP used in that location
 FIXED_NETWORK=""               # router MAC of the network the fixed-IP location belongs to
 HOME_LOCATION="Automatic"      # the normal macOS network location
+AUTO_LOCATION=1                # 1 = switch to the fixed-IP location on its network and back to automatic elsewhere
 LANGUAGE=""                    # "de", "en" or empty (= system language)
 [ -f "$CONF" ] && . "$CONF"
 
@@ -91,6 +96,8 @@ gateway() {
 network_id() {  # router MAC address (falls back to the router IP)
   local g m; g=$(gateway); [ -n "$g" ] || return 0
   m=$(arp -n "$g" 2>/dev/null | awk '/ at /{print $4}')
+  case "$m" in ""|*incomplete*)                     # MAC not known yet: ping the router once
+    ping -c 1 -t 1 "$g" >/dev/null 2>&1; m=$(arp -n "$g" 2>/dev/null | awk '/ at /{print $4}') ;; esac
   case "$m" in ""|*incomplete*) printf '%s' "$g" ;; *) printf '%s' "$m" ;; esac
 }
 lan_cidr() {  # e.g. 192.168.1.0/24
@@ -184,10 +191,10 @@ ask_target() {
       msg=$(L "Bitte eine Adresse eingeben, z. B. 100.101.102.103:8096" "Please enter an address, e.g. 100.101.102.103:8096"); continue
     fi
     if [ -n "$port" ] && ! printf '%s' "$port" | grep -Eq '^[0-9]{1,5}$'; then
-      msg=$(L "„$port“ ist kein gültiger Port. Bitte nochmal eingeben:" "'$port' is not a valid port. Please try again:"); continue
+      msg=$(L "„${port}“ ist kein gültiger Port. Bitte nochmal eingeben:" "'$port' is not a valid port. Please try again:"); continue
     fi
     if printf '%s' "$host" | grep -Eq '^[0-9.]+$' && ! valid_ip "$host"; then
-      msg=$(L "„$host“ ist keine gültige IP-Adresse. Bitte nochmal eingeben:" "'$host' is not a valid IP address. Please try again:"); continue
+      msg=$(L "„${host}“ ist keine gültige IP-Adresse. Bitte nochmal eingeben:" "'$host' is not a valid IP address. Please try again:"); continue
     fi
     [ -n "$port" ] || input="$input:8096"
     TARGET="$input"; conf_set TARGET "$TARGET"
@@ -224,7 +231,10 @@ toggle_value() { local v; eval "v=\$$1"; [ "$v" = 1 ] && v=0 || v=1; eval "$1=$v
 do_toggle_setting() {
   case "$1" in
     LAN_ONLY)                with_restart toggle_value LAN_ONLY ;;
-    AUTO_STOP_ON_LEAVE|AUTO_START) toggle_value "$1" ;;
+    AUTO_STOP_ON_LEAVE|AUTO_START|AWAKE_ONLY_ON_POWER|AUTO_LOCATION) toggle_value "$1" ;;
+    KEEP_AWAKE_LID)
+      if [ "$KEEP_AWAKE_LID" != 1 ] && ! has_lid_permission; then do_lid_permission || return 0; fi
+      toggle_value KEEP_AWAKE_LID ;;
     *) echo "Unknown setting: $1"; return 1 ;;
   esac
   local v; eval "v=\$$1"
@@ -232,12 +242,58 @@ do_toggle_setting() {
     LAN_ONLY)           notify "$(L 'Nur lokales Netzwerk' 'Local network only'): $( [ "$v" = 1 ] && L an on || L aus off )" ;;
     AUTO_STOP_ON_LEAVE) notify "$(L 'Automatisch stoppen beim Verlassen' 'Auto-stop when leaving'): $( [ "$v" = 1 ] && L an on || L aus off )" ;;
     AUTO_START)         notify "$(L 'Automatisch starten' 'Auto-start'): $( [ "$v" = 1 ] && L an on || L aus off )" "$(L 'In vertrauenswürdigen Netzwerken, solange die Menüleiste läuft.' 'On trusted networks, while the menu bar is running.')" ;;
+    KEEP_AWAKE_LID)     if [ "$v" = 1 ]; then is_running && awake_on; else awake_off; fi
+                        notify "$(L 'Weiterlaufen bei zugeklapptem Mac' 'Keep running with the lid closed'): $( [ "$v" = 1 ] && L an on || L aus off )" "$( [ "$v" = 1 ] && L 'Gilt, solange die Brücke läuft. Das Display geht beim Zuklappen aus.' 'Applies while the bridge runs. The display turns off when you close the lid.')" ;;
+    AUTO_LOCATION)      notify "$(L 'Netzwerkprofil automatisch wechseln' 'Switch network location automatically'): $( [ "$v" = 1 ] && L an on || L aus off )" "$( [ "$v" = 1 ] && L "„${FIXED_LOCATION}“ im passenden Netzwerk, sonst „Automatisch“." "\"$FIXED_LOCATION\" on its network, \"Automatic\" everywhere else." || L 'Außerhalb des Netzwerks wird trotzdem immer auf „Automatisch“ zurückgeschaltet.' 'Outside that network TailBridge still always switches back to "Automatic".')" ;;
+    AWAKE_ONLY_ON_POWER) is_running && { if [ "$v" = 1 ] && ! on_ac_power; then awake_off; else awake_on; fi; }
+                        notify "$(L 'Nur am Netzteil wach bleiben' 'Stay awake only on power adapter'): $( [ "$v" = 1 ] && L an on || L aus off )" ;;
   esac
 }
 
 do_language() {
   case "$1" in auto) LANGUAGE="" ;; de|en) LANGUAGE="$1" ;; *) return 0 ;; esac
   conf_set LANGUAGE "$LANGUAGE"
+}
+
+# ---------------------------------------------------------------- stay awake with the lid closed
+# macOS can only keep the whole Mac awake (pmset disablesleep). TailBridge switches this on only while
+# the bridge runs, switches it off on every stop, and turns the display off when the lid is closed.
+# A one-time sudoers rule allows exactly "pmset -a disablesleep 0|1" without a password.
+SUDOERS_FILE="/etc/sudoers.d/tailbridge"
+AWAKE_MARK="$CONF_DIR/awake-active"          # persistent: disablesleep survives reboots, so must our marker
+has_lid_permission() { sudo -n -l /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1; }
+on_ac_power() { pmset -g batt 2>/dev/null | head -1 | grep -q "AC Power"; }
+lid_closed() { ioreg -r -k AppleClamshellState -d 4 2>/dev/null | grep -m1 AppleClamshellState | grep -q Yes; }
+
+awake_on() {
+  [ "$KEEP_AWAKE_LID" = 1 ] || return 0
+  if [ "$AWAKE_ONLY_ON_POWER" = 1 ] && ! on_ac_power; then awake_off; return 0; fi
+  [ -f "$AWAKE_MARK" ] && return 0
+  if sudo -n /usr/bin/pmset -a disablesleep 1 >/dev/null 2>&1; then
+    date +%s > "$AWAKE_MARK"
+  else
+    notify "$(L 'Deckel-zu-Modus braucht eine Berechtigung' 'Lid-closed mode needs a permission')" "$(L 'Einstellungen → Weiterlaufen bei zugeklapptem Mac' 'Settings → Keep running with the lid closed')"
+  fi
+}
+awake_off() {  # only undo what TailBridge itself switched on
+  [ -f "$AWAKE_MARK" ] || return 0
+  sudo -n /usr/bin/pmset -a disablesleep 0 >/dev/null 2>&1 && rm -f "$AWAKE_MARK" "$STATE/lid-dark"
+}
+
+do_lid_permission() {
+  local user tmp
+  user=$(id -un); tmp="$STATE/sudoers.tailbridge"
+  printf '# TailBridge: allow switching lid-close sleep on/off without a password (nothing else)
+%s ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0, /usr/bin/pmset -a disablesleep 1
+' "$user" > "$tmp"
+  local ok
+  ok=$(ui "button returned of (display dialog \"$(L 'TailBridge braucht einmalig deine Erlaubnis, um den Ruhezustand bei zugeklapptem Deckel aus- und wieder einschalten zu dürfen.' 'TailBridge needs your one-time permission to switch lid-close sleep off and on again.')\n\n$(L 'Erlaubt wird nur genau dieser eine Befehl (pmset disablesleep 0/1) – nichts anderes.' 'Only this one command is allowed (pmset disablesleep 0/1) – nothing else.')\" with title \"TailBridge\" @ICON@ buttons {\"$(L Abbrechen Cancel)\", \"$(L Erlauben Allow)\"} default button 2 cancel button 1)") || return 1
+  [ -n "$ok" ] || return 1
+  as_admin "/usr/sbin/visudo -cf '$tmp' && /usr/bin/install -m 0440 -o root -g wheel '$tmp' '$SUDOERS_FILE'" \
+    "$(L 'TailBridge möchte die Berechtigung für den Deckel-zu-Modus einrichten.' 'TailBridge wants to set up the permission for lid-closed mode.')" || return 1
+  rm -f "$tmp"
+  has_lid_permission || { dialog "$(L 'Die Berechtigung konnte nicht eingerichtet werden.' 'The permission could not be set up.')"; return 1; }
+  notify "$(L 'Berechtigung eingerichtet' 'Permission set up')" "$(L 'Der Mac darf jetzt bei zugeklapptem Deckel wach bleiben, solange die Brücke läuft.' 'The Mac may now stay awake with the lid closed while the bridge runs.')"
 }
 
 # ---------------------------------------------------------------- bridge
@@ -255,6 +311,7 @@ do_stop() {  # do_stop [quiet|silent]   silent = internal stop (no notification,
   timer_off
   kill_bridge
   rm -f "$STATE/started" "$STATE/network" "$STATE/ip" "$STATE/lock"
+  awake_off
   if [ "$1" != silent ]; then
     network_id > "$STATE/manual-stop"         # don't auto-start again on this network
     notify "$(L 'Brücke gestoppt' 'Bridge stopped')" "$(L 'Geräte im Netzwerk haben keinen Zugriff mehr.' 'Devices on the network no longer have access.')"
@@ -341,7 +398,8 @@ do_start() {
   [ -f "$STATE/started" ] || date +%s > "$STATE/started"
   network_id > "$STATE/network"; printf '%s' "$ip" > "$STATE/ip"
   rm -f "$STATE/manual-stop"
-  [ "$AUTO_STOP_ON_LEAVE" = 1 ] && nohup /bin/bash "$SELF" _watchdog "$spid" >/dev/null 2>&1 &
+  nohup /bin/bash "$SELF" _watchdog "$spid" >/dev/null 2>&1 &
+  awake_on
 
   local url; url=$(tv_url)
   case "$mode" in
@@ -363,14 +421,30 @@ do_watchdog() {
   start_net=$(cat "$STATE/network" 2>/dev/null); start_ip=$(cat "$STATE/ip" 2>/dev/null)
   while kill -0 "$spid" 2>/dev/null; do
     sleep 15
-    kill -0 "$spid" 2>/dev/null || exit 0
+    kill -0 "$spid" 2>/dev/null || break
+    . "$CONF" 2>/dev/null
+
+    # lid-closed mode: follow the power adapter, turn the display off when the lid closes
+    if [ "$KEEP_AWAKE_LID" = 1 ]; then
+      if [ "$AWAKE_ONLY_ON_POWER" = 1 ] && ! on_ac_power; then awake_off; else awake_on; fi
+      if lid_closed; then
+        [ -f "$STATE/lid-dark" ] || { pmset displaysleepnow >/dev/null 2>&1; touch "$STATE/lid-dark"; }
+      else
+        rm -f "$STATE/lid-dark"
+      fi
+    else
+      awake_off
+    fi
+
+    # network changes
     now_net=$(network_id); now_ip=$(local_ip)
     [ "$now_net" = "$start_net" ] && [ "$now_ip" = "$start_ip" ] && continue
     sleep 10                                 # give Wi-Fi time to reconnect
-    kill -0 "$spid" 2>/dev/null || exit 0
+    kill -0 "$spid" 2>/dev/null || break
     now_net=$(network_id); now_ip=$(local_ip)
     [ -z "$now_net" ] && continue            # no network right now (e.g. Wi-Fi reconnecting)
     if [ "$now_net" != "$start_net" ]; then
+      [ "$AUTO_STOP_ON_LEAVE" = 1 ] || continue
       do_stop silent
       notify "$(L 'Brücke automatisch gestoppt' 'Bridge stopped automatically')" "$(L 'Dein Mac hat das Netzwerk verlassen.' 'Your Mac left the network.')"
       exit 0
@@ -380,6 +454,8 @@ do_watchdog() {
       exit 0
     fi
   done
+  # the bridge ended without "stop" (e.g. crashed): never leave the Mac sleepless
+  is_running || awake_off
 }
 
 do_timer() {
@@ -449,36 +525,70 @@ do_fixed_setup() {
   ip=$(ask_text "$(L "Feste IP-Adresse für deinen Mac in diesem Netzwerk (Router $gw).\n\nAm besten eine Adresse, die der Router nicht automatisch vergibt." "Fixed IP address for your Mac on this network (router $gw).\n\nIdeally an address your router does not hand out automatically.")" "$ip" "$(L Einrichten 'Set up')") || return 0
   valid_ip "$ip" || { dialog "$(L 'Ungültige IP-Adresse.' 'Invalid IP address.')"; return 0; }
   local cmd="/usr/sbin/networksetup -listlocations | grep -qxF '$name' || /usr/sbin/networksetup -createlocation '$name' populate; /usr/sbin/networksetup -switchtolocation '$name'; /usr/sbin/networksetup -setmanualwithdhcprouter '$svc' $ip"
-  as_admin "$cmd" "$(L "TailBridge möchte das Netzwerkprofil „$name“ mit fester IP einrichten." "TailBridge wants to set up the network location '$name' with a fixed IP.")" || return 0
+  as_admin "$cmd" "$(L "TailBridge möchte das Netzwerkprofil „${name}“ mit fester IP einrichten." "TailBridge wants to set up the network location '$name' with a fixed IP.")" || return 0
+  date +%s > "$STATE/loc-switched-at"
   FIXED_LOCATION="$name"; FIXED_IP="$ip"; FIXED_NETWORK=$(network_id)
   conf_set FIXED_LOCATION "$name"; conf_set FIXED_IP "$ip"; conf_set FIXED_NETWORK "$FIXED_NETWORK"
   conf_set HOME_LOCATION "$HOME_LOCATION"
-  notify "$(L 'Feste IP eingerichtet' 'Fixed IP set up')" "$(L "Profil „$name“ mit $ip ist aktiv." "Location '$name' with $ip is active.")"
+  notify "$(L 'Feste IP eingerichtet' 'Fixed IP set up')" "$(L "Profil „${name}“ mit $ip ist aktiv." "Location '$name' with $ip is active.")"
 }
 
-do_location() {  # do_location fixed|home
-  local target label switched=0
+do_location() {  # do_location fixed|home   (manual switch from the menu)
+  local target label switched=0 net
+  net=$(network_id)
   case "$1" in
     fixed) target="$FIXED_LOCATION"; label="$FIXED_LOCATION${FIXED_IP:+ ($FIXED_IP)}" ;;
     home)  target="$HOME_LOCATION";  label="$(L 'Automatisch' 'Automatic')" ;;
     *) return 0 ;;
   esac
   [ -n "$target" ] || return 0
-  networksetup -listlocations 2>/dev/null | grep -qxF "$target" || { dialog "$(L "Das Netzwerkprofil „$target“ gibt es nicht." "The network location '$target' does not exist.")"; return 0; }
+  networksetup -listlocations 2>/dev/null | grep -qxF "$target" || { dialog "$(L "Das Netzwerkprofil „${target}“ gibt es nicht." "The network location '$target' does not exist.")"; return 0; }
   [ "$(networksetup -getcurrentlocation 2>/dev/null)" = "$target" ] && return 0
-  # 1) Touch ID with the TailBridge icon, then switch via scselect (no admin rights needed)
+  # 1) Touch ID with the TailBridge icon (if built), then switch via scselect (no admin rights needed)
   if [ -x "$AUTH" ]; then
-    "$AUTH" "$(L "zum Netzwerkprofil „$label“ zu wechseln" "switch to the network location '$label'")"
-    case $? in
-      0) /usr/sbin/scselect "$target" >/dev/null 2>&1
-         [ "$(networksetup -getcurrentlocation 2>/dev/null)" = "$target" ] && switched=1 ;;
-      1) return 0 ;;
-    esac
+    "$AUTH" "$(L "zum Netzwerkprofil „${label}“ zu wechseln" "switch to the network location '$label'")"
+    [ $? -eq 1 ] && return 0
   fi
+  /usr/sbin/scselect "$target" >/dev/null 2>&1
+  [ "$(networksetup -getcurrentlocation 2>/dev/null)" = "$target" ] && switched=1
   # 2) fallback: sudo (Touch ID if enabled) or the macOS password dialog
   [ "$switched" -eq 1 ] || as_admin "/usr/sbin/networksetup -switchtolocation '$target'" \
-      "$(L "TailBridge möchte zum Netzwerkprofil „$label“ wechseln." "TailBridge wants to switch to the network location '$label'.")" || return 0
+      "$(L "TailBridge möchte zum Netzwerkprofil „${label}“ wechseln." "TailBridge wants to switch to the network location '$label'.")" || return 0
+  date +%s > "$STATE/loc-switched-at"
+  printf '%s' "$net" > "$STATE/loc-manual"      # respect a manual choice on this network
   notify "$(L 'Netzwerkprofil' 'Network location'): $label" "$(L 'Das WLAN verbindet sich kurz neu.' 'Wi-Fi reconnects for a moment.')"
+}
+
+# Automatic switch, called by the menu bar: "home" whenever the fixed-IP location is active on another
+# network (or without a network – a fixed IP elsewhere breaks Wi-Fi), "fixed" on its own network.
+# scselect switches locations without admin rights, just like the Apple menu does.
+do_loc_auto() {
+  local target name
+  case "$1" in home) target="$HOME_LOCATION" ;; fixed) target="$FIXED_LOCATION" ;; *) return 0 ;; esac
+  [ -n "$target" ] || return 0
+  [ "$(networksetup -getcurrentlocation 2>/dev/null)" = "$target" ] && return 0
+  date +%s > "$STATE/loc-switched-at"
+  /usr/sbin/scselect "$target" >/dev/null 2>&1; sleep 1
+  if [ "$(networksetup -getcurrentlocation 2>/dev/null)" != "$target" ]; then
+    notify "$(L 'Netzwerkprofil konnte nicht gewechselt werden' 'Could not switch the network location')" "$(L "Bitte im Menü unter Netzwerkprofil „${target}“ wählen." "Please choose \"$target\" under Network location in the menu.")"
+    return 1
+  fi
+  # ping-pong protection: if we only just switched to the fixed IP and must leave it again,
+  # the fixed IP doesn't work there – pause automatic switching on that network
+  local last; last=$(cat "$STATE/loc-last-auto" 2>/dev/null)
+  if [ "$1" = home ] && [ "${last%% *}" = fixed ] && [ $(( $(date +%s) - ${last##* } )) -lt 300 ]; then
+    printf '%s' "$FIXED_NETWORK" > "$STATE/loc-manual"
+    notify "$(L 'Feste IP funktioniert hier nicht' 'Fixed IP does not work here')" "$(L 'Zurück auf „Automatisch“. Automatischer Wechsel für dieses Netzwerk pausiert – bitte die feste IP neu einrichten.' 'Back to "Automatic". Automatic switching is paused for this network – please set up the fixed IP again.')"
+    echo "home $(date +%s)" > "$STATE/loc-last-auto"
+    return 0
+  fi
+  echo "$1 $(date +%s)" > "$STATE/loc-last-auto"
+  name=$(net_name "$FIXED_NETWORK")
+  if [ "$1" = home ]; then
+    notify "$(L 'Netzwerkprofil: Automatisch' 'Network location: Automatic')" "$(L "Du bist nicht im Netzwerk „${name:-$FIXED_LOCATION}“ – dein Mac bezieht seine Adresse wieder automatisch." "You are not on the \"${name:-$FIXED_LOCATION}\" network – your Mac gets its address automatically again.")"
+  else
+    notify "$(L "Feste IP aktiv ($FIXED_IP)" "Fixed IP active ($FIXED_IP)")" "$(L "Netzwerk „${name:-$FIXED_LOCATION}“ erkannt – der Fernseher findet deinen Mac wie gewohnt." "Network \"${name:-$FIXED_LOCATION}\" detected – your TV finds your Mac as usual.")"
+  fi
 }
 
 # ---------------------------------------------------------------- update
@@ -553,7 +663,8 @@ do_doctor() {
   [ -n "$ip" ] && pass "interface $(lan_iface), address $ip, subnet $(lan_cidr)" || fail "no local network" "connect Wi-Fi or Ethernet"
   [ -n "$n" ] && info "router $(gateway) ($(mask_mac "$n"))$( [ -n "$(net_name "$n")" ] && echo " – \"$(net_name "$n")\"")"
   is_trusted "$n" && pass "network is trusted" || info "network is not trusted (TailBridge asks before starting)"
-  info "network location: $(networksetup -getcurrentlocation 2>/dev/null)$( [ -n "$FIXED_LOCATION" ] && echo " (fixed-IP location: $FIXED_LOCATION / $FIXED_IP)")"
+  info "network location: $(networksetup -getcurrentlocation 2>/dev/null)$( [ -n "$FIXED_LOCATION" ] && echo " (fixed-IP location: $FIXED_LOCATION / $FIXED_IP, automatic switching: $( [ "$AUTO_LOCATION" = 1 ] && echo on || echo off))")"
+  [ -n "$FIXED_LOCATION" ] && [ -z "$FIXED_NETWORK" ] && fail "the fixed-IP location has no known network" "set it up again on that network: menu → Network location → Set up fixed IP again"
   if [ -n "$FIXED_LOCATION" ] && [ "$(networksetup -getcurrentlocation 2>/dev/null)" = "$FIXED_LOCATION" ] && [ -n "$FIXED_NETWORK" ] && [ "$n" != "$FIXED_NETWORK" ]; then
     fail "fixed-IP location active on another network" "tailbridge location home"
   fi
@@ -567,6 +678,20 @@ do_doctor() {
     lsof -nP -iTCP:"$lp" -sTCP:LISTEN >/dev/null 2>&1 && fail "port $lp is used by another program" "choose another port in the settings"
   fi
   info "settings: LAN_ONLY=$LAN_ONLY AUTO_STOP_ON_LEAVE=$AUTO_STOP_ON_LEAVE AUTO_START=$AUTO_START LISTEN_PORT=$lp LANGUAGE=${LANGUAGE:-auto}"
+
+  echo ""; echo "Lid-closed mode"
+  local sd; sd=$(pmset -g 2>/dev/null | awk '/SleepDisabled/{print $2}')
+  if [ "$KEEP_AWAKE_LID" = 1 ]; then
+    has_lid_permission && pass "permission set up ($SUDOERS_FILE)" || fail "permission missing" "menu → Settings → Keep running with the lid closed"
+    info "only on power adapter: $( [ "$AWAKE_ONLY_ON_POWER" = 1 ] && echo yes || echo no ) – currently on $(on_ac_power && echo 'power adapter' || echo battery)"
+  else
+    info "off"
+  fi
+  if [ "${sd:-0}" = 1 ] && ! is_running; then
+    fail "sleep is disabled although the bridge is not running" "sudo pmset -a disablesleep 0"
+  else
+    info "sleep disabled right now: $( [ "${sd:-0}" = 1 ] && echo yes || echo no )"
+  fi
 
   echo ""
   if [ "$bad" -eq 0 ]; then printf '\033[32mEverything looks good.\033[0m (%s checks passed)\n' "$good"
@@ -585,6 +710,8 @@ case "${1:-toggle}" in
   set-port)        do_set_port ;;
   toggle-setting)  do_toggle_setting "$2" ;;
   language)        do_language "$2" ;;
+  lid-permission)  do_lid_permission ;;
+  _awake-off)      is_running || awake_off ;;
   timer)           do_timer "$2" ;;
   timer-off)       timer_off; notify "$(L 'Auto-Stopp abgebrochen' 'Auto-stop cancelled')" "$(L 'Die Brücke läuft weiter.' 'The bridge keeps running.')" ;;
   copy)            url=$(tv_url); printf '%s' "$url" | pbcopy; notify "$(L 'Adresse kopiert' 'Address copied')" "$url" ;;
@@ -596,6 +723,7 @@ case "${1:-toggle}" in
   rename-network)  rename_net "$2" ;;
   fixed-ip-setup)  do_fixed_setup ;;
   location)        do_location "$2" ;;
+  _loc-auto)       do_loc_auto "$2" ;;
   tailscale-up)    open -ga Tailscale 2>/dev/null; [ -n "$TS" ] && "$TS" up >/dev/null 2>&1; notify "$(L 'Tailscale wird verbunden' 'Connecting Tailscale')" "…" ;;
   update)          do_update ;;
   _watchdog)       do_watchdog "$2" ;;

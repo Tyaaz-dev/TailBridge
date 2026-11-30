@@ -13,3 +13,8 @@ jobs:
         run: for f in bin/tailbridge swiftbar/tailbridge.10s.sh install.sh uninstall.sh; do bash -n "$f"; done
       - name: ShellCheck
         run: shellcheck -S warning -e SC1090,SC1091,SC1111,SC2034 bin/tailbridge swiftbar/tailbridge.10s.sh install.sh uninstall.sh
+      - name: bash 3.2 safety (no $VAR directly before non-ASCII characters)
+        run: |
+          if grep -nP '\$[A-Za-z_][A-Za-z0-9_]*[^\x00-\x7F]' bin/tailbridge swiftbar/tailbridge.10s.sh install.sh uninstall.sh; then
+            echo "Use \${VAR} before non-ASCII characters – macOS bash 3.2 treats them as part of the name."; exit 1
+          fi

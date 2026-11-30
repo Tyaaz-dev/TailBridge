@@ -32,8 +32,9 @@ TailBridge nutzt deinen MacBook als Brücke: Der Fernseher verbindet sich mit de
 - **Sicher**: nur Geräte im lokalen Netz, unbekannte Netzwerke müssen bestätigt werden, automatischer Stopp beim Verlassen des Netzwerks
 - **Vertrauenswürdige Netzwerke** mit Namen und optionalem **Auto-Start**, sobald du z. B. bei deinen Eltern ankommst
 - **„Nur dieses Gerät erlauben“** – die Brücke mit einem Klick auf den Fernseher beschränken
+- **Läuft bei zugeklapptem Mac weiter** (optional) – Display aus, Brücke läuft; der Ruhezustand ist wieder erlaubt, sobald die Brücke stoppt
 - **Auto-Stopp** nach 1–4 Stunden
-- **Feste IP** für ein Netzwerk (z. B. bei den Eltern) – mit Warnung, falls das Profil woanders noch aktiv ist
+- **Feste IP** für ein Netzwerk (z. B. bei den Eltern) – TailBridge schaltet dort automatisch darauf um und überall sonst zurück auf „Automatisch“
 - **Einstellungen direkt im Menü**, Diagnose mit `tailbridge doctor`, Updates mit `tailbridge update`
 - **Touch ID**, **Mitteilungen mit eigenem Icon**, **Deutsch und Englisch**
 - Funktioniert mit **jedem TCP-Dienst** im Tailnet
@@ -66,6 +67,13 @@ sed "s/^#auth/auth/" /etc/pam.d/sudo_local.template | sudo tee /etc/pam.d/sudo_l
 ## Sicherheit
 
 Starte die Brücke nur in Netzwerken, denen du vertraust (Familie, Freunde) – **nicht im Café oder Hotel**. Alle Geräte in diesem Netzwerk können den Dienst erreichen; dessen Anmeldung schützt ihn weiterhin. Ins Internet wird nichts freigegeben.
+
+## Zugeklappter Mac
+
+macOS kann nur den ganzen Mac wach halten, nicht eine einzelne App. Mit **Einstellungen → Weiterlaufen bei zugeklapptem Mac** schaltet TailBridge
+den Ruhezustand beim Zuklappen **nur aus, solange die Brücke läuft**, macht das Display beim Zuklappen aus und erlaubt den Ruhezustand bei jedem
+Stopp wieder – optional nur am Netzteil. Dafür richtet TailBridge einmalig eine Berechtigung ein (`/etc/sudoers.d/tailbridge`), die ausschließlich
+`pmset -a disablesleep 0/1` ohne Passwort erlaubt. `./uninstall.sh` entfernt sie wieder.
 
 ## Eigene Icons
 

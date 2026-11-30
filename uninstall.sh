@@ -9,6 +9,19 @@ to_trash() { [ -e "$1" ] || [ -L "$1" ] || return 0; mv "$1" "$HOME/.Trash/$(bas
 echo ""
 echo "Uninstalling TailBridge …"
 [ -x "$APP_SUPPORT/bin/tailbridge" ] && "$APP_SUPPORT/bin/tailbridge" stop silent 2>/dev/null
+if [ -f /etc/sudoers.d/tailbridge ]; then
+  echo "  removing the lid-closed permission (asks for your password) …"
+  sudo /usr/bin/pmset -a disablesleep 0 2>/dev/null
+  sudo rm -f /etc/sudoers.d/tailbridge && echo "  removed /etc/sudoers.d/tailbridge"
+fi
+rm -f "$CONF_DIR/awake-active"
+# never leave the Mac on a fixed-IP network location
+if [ -f "$CONF_DIR/config" ]; then
+  FIXED_LOCATION=""; HOME_LOCATION="Automatic"; . "$CONF_DIR/config"
+  if [ -n "$FIXED_LOCATION" ] && [ "$(networksetup -getcurrentlocation 2>/dev/null)" = "$FIXED_LOCATION" ]; then
+    /usr/sbin/scselect "$HOME_LOCATION" >/dev/null 2>&1 && echo "  switched the network location back to $HOME_LOCATION"
+  fi
+fi
 
 to_trash "/Applications/TailBridge.app"
 to_trash "$HOME/Applications/TailBridge.app"
